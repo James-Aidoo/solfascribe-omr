@@ -68,10 +68,65 @@ const effectiveScenario = namedInContent
     ? contentScenario
     : scenario;
 
-const writeMovement = (bookName, movementFilename) => {
+// The real engine logs one ScoreExporter line per score it writes, even when two scores are
+// written to the same path.
+const writeMovement = (
+  bookName,
+  movementFilename,
+  content = `<fake-mxl scenario="${effectiveScenario}"/>`,
+  { quietLog = false } = {},
+) => {
   const bookDirectory = join(outputDirectory, bookName);
   mkdirSync(bookDirectory, { recursive: true });
-  writeFileSync(join(bookDirectory, movementFilename), `<fake-mxl scenario="${effectiveScenario}"/>`);
+  const path = join(bookDirectory, movementFilename);
+  writeFileSync(path, content);
+  if (quietLog) return;
+  console.log(
+    `INFO  [${bookName}]  ScoreExporter 164  | Score ${movementFilename.replace(/\.mxl$/, '')} exported to ${path}`,
+  );
+};
+
+/**
+ * Audiveris 5.10/5.11's grouping and naming of a book's scores (Book.createScores,
+ * Book.getScoreExportPaths, CLI's temporary score list). A score breaks at a sheet that was
+ * not selected and at a movement start; a sheet with a mid-page movement start holds the end
+ * of one score and the start of the next. A full run names its scores `.mvt1`, `.mvt2`, …;
+ * under `-sheets` the scores sit in a temporary list the book does not know, so every id is
+ * null and every score of a multi-score export is written to the SAME `.mvtnull.mxl` — the
+ * later one overwriting the earlier (Heaven Meko' Bi C, 2026-12-27). Each score's export is
+ * logged as the real 5.10.2 run.log does: the sheets it holds, then the file it went to.
+ * `quietLog` drops both lines, for an engine whose log the service cannot read.
+ */
+const exportBook = (
+  bookName,
+  { totalSheets, brokenSheets = [], movementStarts = [], midPageStarts = [], quietLog = false },
+) => {
+  console.log(`Book ${bookName} has ${totalSheets} sheets`);
+  const selected = sheets ? sheets.map(Number) : Array.from({ length: totalSheets }, (_, index) => index + 1);
+  const broken = selected.filter((sheet) => brokenSheets.includes(sheet));
+  if (broken.length > 0) {
+    for (const sheet of broken) console.log(`Sheet ${bookName}#${sheet} flagged as invalid.`);
+    console.log('Could not export since transcription did not complete successfully');
+    return;
+  }
+  const scores = [];
+  let previousSheet = null;
+  for (const sheet of selected) {
+    const startsScore = previousSheet === null || sheet !== previousSheet + 1 || movementStarts.includes(sheet);
+    if (startsScore) scores.push([]);
+    scores[scores.length - 1].push(sheet);
+    if (midPageStarts.includes(sheet)) scores.push([sheet]);
+    previousSheet = sheet;
+  }
+  scores.forEach((scoreSheets, index) => {
+    const movementId = sheets ? 'null' : String(index + 1);
+    const scoreName = scores.length > 1 ? `${bookName}.mvt${movementId}` : bookName;
+    if (!quietLog) {
+      const sheetTags = scoreSheets.map((sheet) => `#${sheet}`).join('');
+      console.log(`INFO  [${bookName}]  PartwiseBuilder 2706 | Exporting sheet(s): [${sheetTags}]`);
+    }
+    writeMovement(bookName, `${scoreName}.mxl`, `<fake-mxl sheets="${scoreSheets.join(' ')}"/>`, { quietLog });
+  });
 };
 
 /** A real .mxl the way the engine writes one: a zip whose score carries the input's absolute
@@ -188,6 +243,42 @@ switch (effectiveScenario) {
     } else {
       console.log('Sheet #2 flagged invalid — export aborted');
     }
+    break;
+  case 'gap-book':
+    // Heaven Meko' Bi C in small: a broken page in the middle of an otherwise clean book.
+    exportBook('gap-book', { totalSheets: 5, brokenSheets: [3] });
+    break;
+  case 'split-run':
+    // The healthy pages after a broken first page hold a movement start of their own.
+    exportBook('split-run', { totalSheets: 4, brokenSheets: [1], movementStarts: [3] });
+    break;
+  case 'mid-page-split':
+    // A new movement starts halfway down page 3: no choice of pages keeps both halves.
+    exportBook('mid-page-split', { totalSheets: 4, brokenSheets: [1], midPageStarts: [3] });
+    break;
+  case 'gap-then-hang':
+    // Two broken pages leave three runs; the middle one uses its whole budget, so the last
+    // must not start.
+    if (sheets && sheets[0] === '3') await new Promise((resolve) => setTimeout(resolve, 5000));
+    exportBook('gap-then-hang', { totalSheets: 6, brokenSheets: [2, 4] });
+    break;
+  case 'split-run-quiet-log':
+    // split-run on an engine whose log names no export: the `.mvtnull.` file alone shows the loss.
+    exportBook('split-run-quiet-log', { totalSheets: 4, brokenSheets: [1], movementStarts: [3], quietLog: true });
+    break;
+  case 'split-run-then-more':
+    // A run that splits, followed by another run: the redo must keep its place in page order.
+    exportBook('split-run-then-more', { totalSheets: 6, brokenSheets: [1, 5], movementStarts: [3] });
+    break;
+  case 'split-run-then-hang':
+    // The run splits and then uses its whole budget: the file it wrote is all there is.
+    exportBook('split-run-then-hang', { totalSheets: 4, brokenSheets: [1], movementStarts: [3] });
+    if (sheets && sheets.length > 1) await new Promise((resolve) => setTimeout(resolve, 5000));
+    break;
+  case 'slow-salvage':
+    // Every pass takes 2 s: a job limit shared by all passes runs out on the second run.
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    exportBook('slow-salvage', { totalSheets: 5, brokenSheets: [2, 4] });
     break;
   case 'slow':
     await new Promise((resolve) => setTimeout(resolve, 5000));

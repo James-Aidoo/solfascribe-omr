@@ -9,12 +9,13 @@
  *  - A book may export several MOVEMENT files (`<base>.mvt1.mxl`, …) when the engine
  *    can't bridge a page break — all of them are the result, never just the first.
  *  - Audiveris refuses to export a WHOLE book when one sheet fails; retrying with
- *    `-sheets` excluding the broken pages salvages the rest (per-sheet salvage).
+ *    `-sheets` excluding the broken pages salvages the rest (per-sheet salvage), one pass
+ *    per run of consecutive pages, because a `-sheets` export names all its scores alike.
  *  - Some scores abort inside Audiveris's own rhythm analysis ("no correct rhythm") —
  *    unreachable by any retry; clients need this failure class called out explicitly.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mxlWithFixedSource } from './mxlSource.js';
 import { ENGINE_MAX_PIXEL_COUNT, largePageRetryOf, PREFERRED_PDF_RESOLUTION } from './largePages.js';
@@ -71,8 +72,9 @@ export interface OmrResult {
   status: 'done' | 'failed';
   /** Every MusicXML the run produced (one per movement; usually exactly one). */
   movements: MovementFile[];
-  /** Present when per-sheet salvage was applied: the 1-based sheets EXCLUDED to save
-   *  the rest of the book. The client should tell its user these pages are missing. */
+  /** Present when per-sheet salvage was applied: the 1-based sheets missing from the
+   *  result — broken, or healthy but not returned by any salvage pass. The client should
+   *  tell its user these pages are missing. */
   excludedSheets?: number[];
   /** Sentences the client should pass on to its user about HOW the score was read —
    *  today, that large pages were read at a lower resolution than the tuned 400 DPI. */
@@ -374,8 +376,9 @@ interface ConversionState {
 /**
  * Convert one score: a full pass at 400 DPI; when the engine refused a page as too large,
  * ONE pass at the resolution its log implies; when the book exports nothing because
- * individual sheets are broken, ONE salvage retry excluding exactly those sheets. The
- * result always says what happened — movements, exclusions, notes, or a failure class.
+ * individual sheets are broken, a salvage retry over the other sheets (salvageRuns), within
+ * what is left of the job's time limit. The result always says what happened — movements,
+ * exclusions, notes, or a failure class.
  */
 export async function convertScore(
   inputPath: string,
@@ -383,6 +386,7 @@ export async function convertScore(
   options: OmrRunOptions,
   abortSignal?: AbortSignal,
 ): Promise<OmrResult> {
+  const deadline = Date.now() + options.timeoutMs;
   const resolution = PREFERRED_PDF_RESOLUTION;
   const fullPass = await runOnce(inputPath, outputDirectory, options, resolution, undefined, abortSignal);
   if (fullPass.outcome.aborted) return DELETED_WHILE_RUNNING;
@@ -398,7 +402,7 @@ export async function convertScore(
   if (state.pass.movements.length > 0) {
     return { status: 'done', movements: state.pass.movements, ...notesOf(state), logTail: logTailOf(state.log) };
   }
-  return salvageBrokenSheets(inputPath, outputDirectory, options, state, abortSignal);
+  return salvageBrokenSheets(inputPath, outputDirectory, options, state, deadline, abortSignal);
 }
 
 const notesOf = (state: ConversionState) => (state.notes.length > 0 ? { notes: state.notes } : {});
@@ -435,6 +439,190 @@ async function refitAfterTooLargeRefusal(
   };
 }
 
+/** Ascending sheet numbers grouped into runs of consecutive pages: 1 2 4 5 → [1 2] [4 5]. */
+export function contiguousRunsOf(sheets: readonly number[]): number[][] {
+  const runs: number[][] = [];
+  for (const sheet of sheets) {
+    const currentRun = runs[runs.length - 1];
+    if (currentRun && sheet === currentRun[currentRun.length - 1]! + 1) currentRun.push(sheet);
+    else runs.push([sheet]);
+  }
+  return runs;
+}
+
+/** How many scores a pass wrote, one ScoreExporter line each (`Score heaven.mvtnull exported
+ *  to …/heaven.mvtnull.mxl`) — counted even when two of them were written to the same path. */
+export function exportedScoreCountOf(log: string): number {
+  return log.match(/\bScore \S.{0,500} exported to /g)?.length ?? 0;
+}
+
+/** The sheets of each score a pass wrote, from the line the engine logs before each export
+ *  (`PartwiseBuilder | Exporting sheet(s): [#1#2#3#4]`, Heaven Meko' Bi C's 5.10.2 run.log). */
+export function exportedScoreSheetsOf(log: string): number[][] {
+  return [...log.matchAll(/Exporting sheet\(s\): \[((?:#\d{1,4})+)\]/g)].map((match) =>
+    match[1]!.split('#').slice(1).map(Number),
+  );
+}
+
+/**
+ * The runs that redo a run whose scores all went to one file. It splits where its scores begin
+ * and end, so each score keeps its pages together and its context across page breaks, and a
+ * page two scores share is redone alone. When the log does not say which sheets every page's
+ * score holds (5.11.0's log is unverified), every page is redone alone.
+ */
+export function redoRunsOf(run: readonly number[], scoreSheets: readonly number[][]): number[][] {
+  const pageByPage = run.map((sheet) => [sheet]);
+  const scoresHolding = (sheet: number) => scoreSheets.filter((sheets) => sheets.includes(sheet));
+  if (run.some((sheet) => scoresHolding(sheet).length === 0)) return pageByPage;
+  const redoRuns: number[][] = [];
+  let previousScore: readonly number[] | null = null;
+  for (const sheet of run) {
+    const holders = scoresHolding(sheet);
+    const score = holders.length === 1 ? holders[0]! : null;
+    if (score !== null && score === previousScore) redoRuns[redoRuns.length - 1]!.push(sheet);
+    else redoRuns.push([sheet]);
+    previousScore = score;
+  }
+  return redoRuns.length > 1 ? redoRuns : pageByPage;
+}
+
+/**
+ * `sheets-1-4/heaven.mvtnull.mxl`, 3 → `sheets-1-4/heaven.mvt3.mxl`. The SolfaScribe app joins
+ * the files of a job whose names carry a `.mvt<digits>.` tag, in tag order, and keeps only the
+ * first of any others (packages/parsers/src/movements.ts movementNumberOf), so every salvaged
+ * file needs a number.
+ */
+export function salvagedMovementNameOf(filename: string, movementNumber: number): string {
+  return filename.replace(/(?:\.mvt[^./]*)?\.mxl$/i, `.mvt${movementNumber}.mxl`);
+}
+
+const runFolderOf = (run: readonly number[]) =>
+  run.length === 1 ? `sheet-${run[0]}` : `sheets-${run[0]}-${run[run.length - 1]}`;
+
+const partOfPageLostNote = (sheet: number) =>
+  `A new piece starts partway down page ${sheet}, and the scan engine could keep only one of its two parts, so the start of that page is missing.`;
+
+const pagesPhraseOf = (sheets: readonly number[]) =>
+  sheets.length === 1 ? `page ${sheets[0]}` : `pages ${sheets.slice(0, -1).join(', ')} and ${sheets[sheets.length - 1]}`;
+
+const outOfTimeNote = (sheets: readonly number[]) =>
+  `The scan ran out of time before it could read ${pagesPhraseOf(sheets)}, so ${sheets.length === 1 ? 'it is' : 'they are'} missing.`;
+
+type SalvagePass = Awaited<ReturnType<typeof runOnce>>;
+
+/** What the salvage passes have kept and lost so far, in page order. */
+interface SalvageOutcome {
+  movements: MovementFile[];
+  lostSheets: number[];
+  /** The lost sheets the job's time limit took: never tried, or cut off mid-pass. */
+  outOfTimeSheets: number[];
+  notes: string[];
+  log: string;
+  timedOut: boolean;
+}
+
+/**
+ * Whether a pass wrote more scores than it left files. The primary sign is a `.mvtnull.` file:
+ * the engine names a `-sheets` export that way only when it holds several scores (one score
+ * is `<base>.mxl`), and it needs no log. The ScoreExporter lines are the second sign.
+ */
+const passLostAScore = (pass: SalvagePass) =>
+  pass.movements.some((movement) => /\.mvtnull\.mxl$/i.test(movement.filename)) ||
+  exportedScoreCountOf(pass.outcome.log) > pass.movements.length;
+
+/**
+ * The engine's `-sheets` export gives every score the same file name (its score ids are
+ * null outside a full run), so a pass that yields two scores keeps only the last. Each run
+ * of consecutive healthy pages is therefore its own pass, in its own folder; a run that still
+ * yields more than one score is redone at its scores' edges (redoRunsOf). All passes share
+ * the job's time limit, counted from its start: the client stops waiting soon after it.
+ */
+async function salvageRuns(
+  inputPath: string,
+  outputDirectory: string,
+  options: OmrRunOptions,
+  pdfResolution: number,
+  runs: number[][],
+  deadline: number,
+  abortSignal?: AbortSignal,
+): Promise<SalvageOutcome | OmrResult> {
+  const salvage: SalvageOutcome = { movements: [], lostSheets: [], outOfTimeSheets: [], notes: [], log: '', timedOut: false };
+  const pendingRuns = [...runs];
+  while (pendingRuns.length > 0) {
+    const run = pendingRuns.shift()!;
+    const remainingMs = deadline - Date.now();
+    if (salvage.timedOut || remainingMs <= 0) {
+      salvage.timedOut = true;
+      recordLostSheets(salvage, run, true);
+      continue;
+    }
+    const folder = runFolderOf(run);
+    const passOptions = { ...options, timeoutMs: remainingMs };
+    const pass = await runOnce(inputPath, join(outputDirectory, folder), passOptions, pdfResolution, run, abortSignal);
+    if (pass.outcome.aborted) return DELETED_WHILE_RUNNING;
+    salvage.log += `\n--- salvage retry (sheets ${run.join(', ')}) ---\n${pass.outcome.log}`;
+    salvage.timedOut = pass.outcome.timedOut;
+    const lostAScore = passLostAScore(pass);
+    if (lostAScore && run.length > 1 && !pass.outcome.timedOut) {
+      await rm(join(outputDirectory, folder), { recursive: true, force: true });
+      pendingRuns.unshift(...redoRunsOf(run, exportedScoreSheetsOf(pass.outcome.log)));
+      continue;
+    }
+    await keepPass(salvage, outputDirectory, folder, run, pass, lostAScore);
+  }
+  if (salvage.outOfTimeSheets.length > 0) salvage.notes.push(outOfTimeNote(salvage.outOfTimeSheets));
+  return salvage;
+}
+
+function recordLostSheets(salvage: SalvageOutcome, sheets: readonly number[], outOfTime: boolean): void {
+  salvage.lostSheets.push(...sheets);
+  if (outOfTime) salvage.outOfTimeSheets.push(...sheets);
+}
+
+/** Keep what a pass that will not be redone returned, and record the pages it lost. */
+async function keepPass(
+  salvage: SalvageOutcome,
+  outputDirectory: string,
+  folder: string,
+  run: readonly number[],
+  pass: SalvagePass,
+  lostAScore: boolean,
+): Promise<void> {
+  if (pass.movements.length === 0) {
+    recordLostSheets(salvage, run, pass.outcome.timedOut);
+  } else if (lostAScore && run.length > 1) {
+    // A run that split and then ran out of time: no redo can run, so its file stays. The file
+    // holds the score exported last; when the log does not say which sheets that score holds,
+    // the whole run is reported missing rather than a missing page passed over in silence.
+    const scoreSheets = exportedScoreSheetsOf(pass.outcome.log);
+    const keptSheets = scoreSheets[scoreSheets.length - 1] ?? [];
+    recordLostSheets(salvage, run.filter((sheet) => !keptSheets.includes(sheet)), true);
+  } else if (lostAScore) {
+    salvage.notes.push(partOfPageLostNote(run[0]!));
+  }
+  await keepMovements(salvage, outputDirectory, folder, pass.movements);
+}
+
+/** Each kept file takes the next `.mvt<K>.` number (salvagedMovementNameOf), so K counts the
+ *  salvaged movements in page order across every pass. */
+async function keepMovements(
+  salvage: SalvageOutcome,
+  outputDirectory: string,
+  folder: string,
+  movements: readonly MovementFile[],
+): Promise<void> {
+  const renames = movements.map((movement, index) => {
+    const from = `${folder}/${movement.filename}`;
+    return { from, to: salvagedMovementNameOf(from, salvage.movements.length + index + 1), bytes: movement.bytes };
+  });
+  // Through a temporary name, so no file is renamed over another file of the same pass.
+  for (const { from, to } of renames) {
+    await rename(join(outputDirectory, from), join(outputDirectory, `${to}.renaming`));
+  }
+  for (const { to } of renames) await rename(join(outputDirectory, `${to}.renaming`), join(outputDirectory, to));
+  salvage.movements.push(...renames.map(({ to, bytes }) => ({ filename: to, bytes })));
+}
+
 /**
  * Per-sheet salvage: Audiveris refuses whole-book export over one broken page. When the
  * log names the broken sheets AND the total, retry on the healthy complement. The total
@@ -446,6 +634,7 @@ async function salvageBrokenSheets(
   outputDirectory: string,
   options: OmrRunOptions,
   state: ConversionState,
+  deadline: number,
   abortSignal?: AbortSignal,
 ): Promise<OmrResult> {
   const passLog = state.pass.outcome.log;
@@ -470,21 +659,24 @@ async function salvageBrokenSheets(
       logTail: logTailOf(state.log),
     };
   }
-  const salvagePass = await runOnce(
+  const salvage = await salvageRuns(
     inputPath,
     outputDirectory,
     options,
     state.pdfResolution,
-    healthySheets,
+    contiguousRunsOf(healthySheets),
+    deadline,
     abortSignal,
   );
-  const combinedLog = `${state.log}\n--- salvage retry (sheets ${healthySheets.join(', ')}) ---\n${salvagePass.outcome.log}`;
-  if (salvagePass.movements.length > 0) {
+  if ('status' in salvage) return salvage;
+  const combinedLog = `${state.log}${salvage.log}`;
+  const notes = [...state.notes, ...salvage.notes];
+  if (salvage.movements.length > 0) {
     return {
       status: 'done',
-      movements: salvagePass.movements,
-      excludedSheets: brokenSheets,
-      ...notesOf(state),
+      movements: salvage.movements,
+      excludedSheets: [...brokenSheets, ...salvage.lostSheets].sort((left, right) => left - right),
+      ...(notes.length > 0 ? { notes } : {}),
       logTail: logTailOf(combinedLog),
     };
   }
@@ -492,7 +684,7 @@ async function salvageBrokenSheets(
     status: 'failed',
     movements: [],
     ...notesOf(state),
-    failure: classifyFailure(combinedLog, salvagePass.outcome.timedOut),
+    failure: classifyFailure(combinedLog, salvage.timedOut),
     logTail: logTailOf(combinedLog),
   };
 }

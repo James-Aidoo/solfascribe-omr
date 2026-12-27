@@ -25,9 +25,23 @@ Built as the conversion companion of [SolfaScribe](https://github.com/James-Aido
   a page break it can't bridge and exports several `.mvtN.mxl` files. The job manifest
   lists every movement; a naive wrapper returning "the file" silently loses whole pieces.
 - **Per-sheet salvage.** Audiveris refuses to export a whole book when one page fails.
-  When the log names the broken sheets, the service retries once on the healthy pages and
+  When the log names the broken sheets, the service retries on the healthy pages and
   reports `excludedSheets` — so the client can tell its user exactly which pages are
-  missing instead of failing the whole score.
+  missing instead of failing the whole score. The retry is one pass per run of consecutive
+  healthy pages, each into its own folder, and the movements come back in page order: under
+  `-sheets` the engine writes every score of a pass to the same file name
+  (`<base>.mvtnull.mxl`, its score ids are null outside a full run), so a single pass over
+  pages 1–4 and 6–9 kept only 6–9 (Heaven Meko' Bi C, 2026-12-27). Each salvaged file is
+  renamed `<base>.mvtK.mxl`, K counting 1, 2, 3… in page order across every pass, because
+  clients join a job's files by that tag (the SolfaScribe app keeps only the first file of
+  any others). A pass that still loses a score — it left a `.mvtnull.mxl` file, or its log has
+  more `ScoreExporter … exported to` lines than it left files — is redone at the edges of its
+  scores, which the log's `Exporting sheet(s): [#…]` lines name (page by page when it names
+  none); a page that alone holds two movements keeps the later one and the job's `notes` say
+  the start of that page is missing. The salvage passes share what is left of the job's
+  `OMR_TIMEOUT_MS`, counted from its start. Pages a retry could not return — it exported
+  nothing, or time ran out before they were read — join `excludedSheets`, and a note names
+  the pages time took.
 - **Honest failure classes.** `rhythm-analysis-abort` (Audiveris's own rhythm step gave
   up — no retry can help), `unreadable-input`, `page-too-large` (below), `timeout`,
   `omr-failed` — each with a log tail for diagnosis.
